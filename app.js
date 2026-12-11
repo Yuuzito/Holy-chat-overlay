@@ -2437,25 +2437,27 @@
         if (!window.KickChatClient) return { list: [], set: new Set() };
         const channelEmotes = KickChatClient.getPack(config.channel).emotes;
         const globalEmotes = KickChatClient.getGlobalPack ? KickChatClient.getGlobalPack().emotes : null;
+
+        const cached = packNamesCache.get(channelEmotes);
+        if (cached && cached.global === globalEmotes) return cached;
+
         const list = [];
         const seen = new Set();
-        if (channelEmotes) {
-            for (const [name, data] of channelEmotes) {
+        const add = (map) => {
+            if (!map) return;
+            for (const [name, data] of map) {
                 if (!data.zeroWidth && !seen.has(name)) {
                     seen.add(name);
                     list.push(name);
                 }
             }
-        }
-        if (globalEmotes) {
-            for (const [name, data] of globalEmotes) {
-                if (!data.zeroWidth && !seen.has(name)) {
-                    seen.add(name);
-                    list.push(name);
-                }
-            }
-        }
-        return { list, set: seen };
+        };
+        add(channelEmotes);
+        add(globalEmotes);
+
+        const built = { global: globalEmotes, list, set: seen };
+        packNamesCache.set(channelEmotes, built);
+        return built;
     }
 
     function packEmoteNames() {
@@ -3247,11 +3249,24 @@
         });
     }
 
+    // The bot list is another ", "-separated string that only the settings page changes;
+    // rebuilding its Set per message was pure allocation in the live path
+    let botsKey = null;
+    let botsSet = new Set();
+
+    function hiddenBots() {
+        if (botsKey !== config.bots) {
+            botsKey = config.bots;
+            botsSet = new Set((config.bots || '').split(', '));
+        }
+        return botsSet;
+    }
+
     // Messages left out of the chat by "Ocultar bots" and "Ocultar comandos"
     function isFiltered(msg) {
         const author = (msg.sender?.username || '').toLowerCase();
         if (window.HolyOptions.isIgnored(config, author)) return true;
-        if (config.hideBots && author && config.bots.split(', ').includes(author)) return true;
+        if (config.hideBots && author && hiddenBots().has(author)) return true;
         return config.hideCommands && (msg.content || '').trimStart().startsWith('!');
     }
 

@@ -176,8 +176,18 @@
         if (chatArea) chatArea.classList.toggle('dir-top', config.direction === 'top' && Catalog.designShows(design.id, 'direction'));
     }
 
+    // config.ignoredUsers is a normalized ", "-separated list, so the Set behind it only changes
+    // when the list does. Keeping it avoids splitting the string for every message.
+    let ignoredKey = null;
+    let ignoredSet = new Set();
+
     function isIgnored(config, author) {
-        return Boolean(author) && Boolean(config.ignoredUsers) && config.ignoredUsers.split(', ').includes(author);
+        if (!author || !config.ignoredUsers) return false;
+        if (ignoredKey !== config.ignoredUsers) {
+            ignoredKey = config.ignoredUsers;
+            ignoredSet = new Set(config.ignoredUsers.split(', '));
+        }
+        return ignoredSet.has(author);
     }
 
     // Whether a donation / reward row is shown with these settings

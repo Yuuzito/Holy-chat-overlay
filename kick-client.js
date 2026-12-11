@@ -15,10 +15,23 @@ class KickCache {
     static LEGACY_PREFIXES = ['7tv_'];
     static pruneTimer = null;
 
+    static EXP_TAIL_RE = /["{,]exp":(\d+)\}\s*$/;
+
+    // Reads exp from the end of {"val":...,"exp":123} without parsing a 1MB JSON payload
+    static readExp(raw) {
+        const m = this.EXP_TAIL_RE.exec(raw.slice(-48));
+        return m ? Number(m[1]) : null;
+    }
+
     static get(key) {
         try {
             const raw = localStorage.getItem(this.PREFIX + key);
             if (!raw) return null;
+            const fastExp = this.readExp(raw);
+            if (fastExp && Date.now() > fastExp) {
+                localStorage.removeItem(this.PREFIX + key);
+                return null;
+            }
             const item = JSON.parse(raw);
             if (item.exp && Date.now() > item.exp) {
                 localStorage.removeItem(this.PREFIX + key);
@@ -69,11 +82,20 @@ class KickCache {
                     continue;
                 }
                 try {
-                    const item = JSON.parse(localStorage.getItem(k));
-                    if (item && item.exp && now > item.exp) {
+                    const raw = localStorage.getItem(k);
+                    if (!raw) {
+                        keysToRemove.push(k);
+                        continue;
+                    }
+                    let exp = this.readExp(raw);
+                    if (exp === null) {
+                        const item = JSON.parse(raw);
+                        exp = (item && item.exp) || 0;
+                    }
+                    if (exp && now > exp) {
                         keysToRemove.push(k);
                     } else if (name !== 'overlay_settings') {
-                        live.push({ key: k, exp: (item && item.exp) || Infinity });
+                        live.push({ key: k, exp: exp || Infinity });
                     }
                 } catch (err) {
                     keysToRemove.push(k);
@@ -101,8 +123,9 @@ class KickCache {
 }
 
 /**
- * Kick API access. Kick does not send CORS headers to browsers, so requests usually need a proxy;
- * the strategy that last worked is remembered and tried first.
+ * Kick API access. Kick's API reflects the request Origin and sends CORS headers, so the direct
+ * request works from browsers and is the fastest; the public proxies are only a fallback for
+ * environments that block it (and are often rate-limited or down).
  */
 class KickApi {
     static STRATEGY_KEY = 'fetch_strategy';
@@ -129,7 +152,9 @@ class KickApi {
             const saved = KickCache.get(this.STRATEGY_KEY);
             this.preferred = Number.isInteger(saved) && saved >= 0 && saved < this.STRATEGIES.length ? saved : 0;
         }
-        const order = [this.preferred, ...this.STRATEGIES.keys()].filter((v, i, a) => a.indexOf(v) === i);
+        // The direct request is always tried first: it is the fastest and normally works, so a
+        // stale cached proxy (which can hang for the whole attempt timeout) never delays the chat.
+        const order = [0, ...this.STRATEGIES.keys()].filter((v, i, a) => a.indexOf(v) === i);
 
         for (const i of order) {
             try {
@@ -175,6 +200,7 @@ class SevenTVCosmetics {
     static queue = [];
     static flushTimer = null;
     static persistTimer = null;
+    static persistDirty = false;
     static active = 0;
     static backoffMs = 0;
     static backoffUntil = 0;
@@ -184,44 +210,76 @@ class SevenTVCosmetics {
         this.entries = new Map();
         const stored = KickCache.get(this.CACHE_KEY);
         const oldest = Date.now() - this.STALE_MAX;
+        let hadNegatives = false;
         if (Array.isArray(stored)) {
             stored.forEach(([id, e]) => {
+                if (!id || !e || !(e.exp > oldest)) return;
+                // Negative results are not worth keeping: the first message from that user
+                // fetches them again anyway, and they only take cache space
+                if (!e.v) {
+                    hadNegatives = true;
+                    return;
+                }
                 // Keep last known style for instant rendering, but mark exp as expired (0)
                 // so the first time each chatter speaks after OBS load/reload, a background
                 // check fetches their latest 7TV cosmetics without delaying their message.
-                if (id && e && e.exp > oldest) this.entries.set(id, { v: e.v, exp: 0 });
+                this.entries.set(id, { v: e.v, exp: 0 });
             });
+        }
+        // Older versions persisted negatives too: rewrite the cache once to drop them
+        if (hadNegatives) {
+            this.persistDirty = true;
+            this.schedulePersist();
         }
     }
 
-    static persist() {
+    static persist(force = false) {
         if (this.persistTimer) {
             clearTimeout(this.persistTimer);
             this.persistTimer = null;
         }
-        if (this.entries) {
-            KickCache.set(this.CACHE_KEY, Array.from(this.entries.entries()), this.STALE_MAX);
-        }
+        // Nothing that gets written changed (only negative lookups arrived): skip the
+        // JSON.stringify + localStorage write entirely
+        if (!this.entries || (!force && !this.persistDirty)) return;
+        // Only users that actually have a style are written: on load every stored entry is
+        // re-checked anyway, so negative results would only make the payload (and the
+        // JSON.stringify behind it) bigger for nothing.
+        const stored = [];
+        this.entries.forEach((entry, id) => {
+            if (entry.v) stored.push([id, entry]);
+        });
+        this.persistDirty = false;
+        KickCache.set(this.CACHE_KEY, stored, this.STALE_MAX);
     }
 
     static schedulePersist() {
         if (!this.persistTimer) {
+            // Serializing up to MAX_ENTRIES styles and writing them to localStorage is a real
+            // main-thread cost in OBS, so it runs at most once a minute. A clean unload still
+            // persists via the pagehide listener; this is only the crash safety net.
             this.persistTimer = setTimeout(() => {
                 this.persistTimer = null;
                 const run = () => this.persist();
                 if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 5000 });
                 else run();
-            }, 15000);
+            }, 60000);
         }
     }
 
     static remember(id, value, ttl) {
+        const previous = this.entries.get(id);
         this.entries.delete(id);
         this.entries.set(id, { v: value, exp: Date.now() + ttl });
+        // Negative results are not persisted, so only a positive style (new or refreshed) or
+        // the removal of a positive one actually needs a write.
+        if (value || (previous && previous.v)) this.persistDirty = true;
         while (this.entries.size > this.MAX_ENTRIES) {
-            this.entries.delete(this.entries.keys().next().value);
+            const oldestId = this.entries.keys().next().value;
+            const oldest = this.entries.get(oldestId);
+            if (oldest && oldest.v) this.persistDirty = true;
+            this.entries.delete(oldestId);
         }
-        this.schedulePersist();
+        if (this.persistDirty) this.schedulePersist();
     }
 
     /**
@@ -231,7 +289,7 @@ class SevenTVCosmetics {
     static expireAll() {
         this.load();
         this.entries.forEach(e => { e.exp = 0; });
-        this.persist();
+        this.persist(true);
     }
 
     /** Resolves to { color, paint: {background, color, filter}|null, badge: {type:'7tv', text, imageUrl}|null } | null */
@@ -1291,8 +1349,10 @@ class KickChatClient extends EventTarget {
         this.openSocket();
     }
 
-    static HEARTBEAT_MS = 20000;
-    static PONG_TIMEOUT_MS = 10000;
+    // Ping often enough that a silently-dead connection (no close event) is noticed fast:
+    // worst case is one heartbeat interval plus the pong timeout. 10s + 5s = ~15s instead of ~30s.
+    static HEARTBEAT_MS = 10000;
+    static PONG_TIMEOUT_MS = 5000;
     static CONNECT_TIMEOUT_MS = 10000;
 
     openSocket() {
@@ -1395,12 +1455,13 @@ class KickChatClient extends EventTarget {
         if (this.shouldReconnect) this.scheduleReconnect();
     }
 
-    // Never gives up: an OBS source has nobody watching to reload it, so it keeps retrying every minute at most
+    // Never gives up: an OBS source has nobody watching to reload it. The cap stays short (15 s)
+    // so a network blip costs seconds of chat, not a full minute.
     scheduleReconnect() {
         if (!this.shouldReconnect) return;
         if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
         this.reconnectAttempts++;
-        const delay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempts - 1), 60000);
+        const delay = Math.min(1000 * Math.pow(1.5, this.reconnectAttempts - 1), 15000);
         this.reconnectTimeout = setTimeout(() => {
             this.reconnectTimeout = null;
             this.connect();
